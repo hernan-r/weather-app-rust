@@ -4,7 +4,6 @@ use eframe::egui::*;
 use retro::*;
 use serde::Deserialize;
 use std::{
-    env,
     sync::mpsc::{self, Receiver},
     thread,
 };
@@ -61,81 +60,233 @@ struct ForecastItem {
     main: MainWeather,
     weather: Vec<Condition>,
 }
-#[derive(Clone, Deserialize)]
-struct Forecast {
-    list: Vec<ForecastItem>,
-}
-
 struct WeatherData {
     current: Current,
     forecast: Vec<ForecastItem>,
 }
 
-fn fetch(city: String, key: String) -> Result<WeatherData, String> {
+fn fetch(city: String) -> Result<WeatherData, String> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(api_error)?;
-    let places: Vec<Geo> = client
-        .get("https://api.openweathermap.org/geo/1.0/direct")
-        .query(&[
-            ("q", city.as_str()),
-            ("limit", "1"),
-            ("appid", key.as_str()),
-        ])
-        .send()
-        .map_err(api_error)?
-        .error_for_status()
-        .map_err(api_error)?
-        .json()
-        .map_err(api_error)?;
-    let place = places.into_iter().next().ok_or_else(|| {
-        "No encontramos esa ciudad. Prueba con ciudad y país (ej. Córdoba, AR).".to_string()
-    })?;
-    let coords = [
-        ("lat", place.lat.to_string()),
-        ("lon", place.lon.to_string()),
-        ("units", "metric".into()),
-        ("lang", "es".into()),
-        ("appid", key),
+    let (name, country_code) = parse_city(&city);
+    if name.is_empty() {
+        return Err("Ingresá una ciudad.".into());
+    }
+    let mut query = vec![
+        ("name", name.to_owned()),
+        ("count", "10".to_owned()),
+        ("language", "es".to_owned()),
     ];
-    let current = client
-        .get("https://api.openweathermap.org/data/2.5/weather")
-        .query(&coords)
+    if let Some(code) = country_code.as_ref() {
+        query.push(("countryCode", code.clone()));
+    }
+    let raw_place: serde_json::Value = client
+        .get("https://geocoding-api.open-meteo.com/v1/search")
+        .query(&query)
         .send()
         .map_err(api_error)?
         .error_for_status()
         .map_err(api_error)?
         .json()
         .map_err(api_error)?;
-    let forecast: Forecast = client
-        .get("https://api.openweathermap.org/data/2.5/forecast")
-        .query(&coords)
-        .send()
-        .map_err(api_error)?
-        .error_for_status()
-        .map_err(api_error)?
-        .json()
-        .map_err(api_error)?;
+    let result = raw_place["results"]
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| {
+            "No encontramos esa ciudad. Prueba con ciudad y país (ej. Rosario, AR).".to_string()
+        })?;
+    let place = Geo {
+        lat: result["latitude"].as_f64().unwrap_or_default(),
+        lon: result["longitude"].as_f64().unwrap_or_default(),
+    };
+    let raw: serde_json::Value = client.get("https://api.open-meteo.com/v1/forecast")
+        .query(&[("latitude", place.lat.to_string()), ("longitude", place.lon.to_string()),
+        ("current", "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m".to_string()),
+        ("hourly", "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation_probability,weather_code,pressure_msl,cloud_cover,visibility,wind_speed_10m,wind_direction_10m".to_string()),
+        ("daily", "temperature_2m_max,temperature_2m_min,sunrise,sunset".to_string()), ("forecast_days", "5".to_string()), ("timezone", "auto".to_string()), ("wind_speed_unit", "ms".to_string())])
+        .send().map_err(api_error)?.error_for_status().map_err(api_error)?.json().map_err(api_error)?;
+    convert_open_meteo(raw, result["name"].as_str().unwrap_or(&city))
+}
+
+fn parse_city(city: &str) -> (&str, Option<String>) {
+    let mut parts = city.splitn(2, ',').map(str::trim);
+    let name = parts.next().unwrap_or_default();
+    let country_code = parts
+        .next()
+        .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_uppercase);
+    (name, country_code)
+}
+
+fn local_timestamp(value: &str, offset_seconds: i64) -> i64 {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
+        .map(|local| local.and_utc().timestamp() - offset_seconds)
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(value).map(|dt| dt.timestamp()))
+        .unwrap_or_default()
+}
+
+fn convert_open_meteo(raw: serde_json::Value, name: &str) -> Result<WeatherData, String> {
+    let current = &raw["current"];
+    let hourly = &raw["hourly"];
+    let daily = &raw["daily"];
+    let num = |v: &serde_json::Value, k: &str, i: usize| v[k][i].as_f64().unwrap_or_default();
+    let code = |v: f64| match v as i32 {
+        0 => ("Despejado", "01d"),
+        1..=3 => ("Nubes y claros", "02d"),
+        45 | 48 => ("Niebla", "50d"),
+        51..=67 => ("Llovizna o lluvia", "10d"),
+        71..=77 => ("Nieve", "13d"),
+        80..=82 => ("Chubascos", "09d"),
+        95..=99 => ("Tormenta", "11d"),
+        _ => ("Variable", "03d"),
+    };
+    let timezone = raw["utc_offset_seconds"].as_i64().unwrap_or_default() as i32;
+    let dt = local_timestamp(
+        current["time"].as_str().unwrap_or_default(),
+        timezone as i64,
+    );
+    let ccode = code(current["weather_code"].as_f64().unwrap_or_default());
+    let current_data = Current {
+        timezone,
+        name: name.into(),
+        dt,
+        visibility: Some(10000.),
+        main: MainWeather {
+            temp: current["temperature_2m"].as_f64().unwrap_or_default(),
+            feels_like: current["apparent_temperature"].as_f64().unwrap_or_default(),
+            temp_min: num(daily, "temperature_2m_min", 0),
+            temp_max: num(daily, "temperature_2m_max", 0),
+            pressure: current["pressure_msl"].as_f64().unwrap_or_default(),
+            humidity: current["relative_humidity_2m"].as_f64().unwrap_or_default(),
+        },
+        weather: vec![Condition {
+            description: ccode.0.into(),
+            icon: ccode.1.into(),
+        }],
+        wind: Wind {
+            speed: current["wind_speed_10m"].as_f64().unwrap_or_default(),
+            deg: current["wind_direction_10m"].as_f64(),
+        },
+        clouds: Some(Clouds {
+            all: current["cloud_cover"].as_f64().unwrap_or_default(),
+        }),
+        sys: Some(Sys {
+            country: None,
+            sunrise: daily["sunrise"][0]
+                .as_str()
+                .map(|s| local_timestamp(s, timezone as i64)),
+            sunset: daily["sunset"][0]
+                .as_str()
+                .map(|s| local_timestamp(s, timezone as i64)),
+        }),
+    };
+    let times = hourly["time"]
+        .as_array()
+        .ok_or_else(|| "Respuesta horaria inválida de Open-Meteo.".to_string())?;
+    let forecast = times
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(40)
+        .map(|(i, t)| {
+            let temp = num(hourly, "temperature_2m", i);
+            let cond = code(num(hourly, "weather_code", i));
+            ForecastItem {
+                dt: local_timestamp(t.as_str().unwrap_or_default(), timezone as i64),
+                pop: hourly["precipitation_probability"][i]
+                    .as_f64()
+                    .map(|v| v / 100.),
+                main: MainWeather {
+                    temp,
+                    feels_like: num(hourly, "apparent_temperature", i),
+                    temp_min: temp,
+                    temp_max: temp,
+                    pressure: num(hourly, "pressure_msl", i),
+                    humidity: num(hourly, "relative_humidity_2m", i),
+                },
+                weather: vec![Condition {
+                    description: cond.0.into(),
+                    icon: cond.1.into(),
+                }],
+            }
+        })
+        .collect();
     Ok(WeatherData {
-        current,
-        forecast: forecast.list,
+        current: current_data,
+        forecast,
     })
 }
 
 fn api_error(e: reqwest::Error) -> String {
     // La URL de reqwest puede incluir appid. Mostrar solo mensajes controlados.
     match e.status().map(|s| s.as_u16()) {
-        Some(401) => "Clave API inválida o todavía no activada. Revisa OPENWEATHER_API_KEY.".into(),
+        Some(401) => "Open-Meteo rechazó la solicitud.".into(),
         Some(404) => "No se encontró la ubicación solicitada.".into(),
-        Some(429) => {
-            "Se alcanzó el límite de consultas de OpenWeatherMap. Intenta más tarde.".into()
-        }
-        Some(code) => format!("OpenWeatherMap respondió con error {code}."),
-        None if e.is_decode() => "Respuesta incompleta de OpenWeather.".into(),
+        Some(429) => "Se alcanzó el límite de consultas de Open-Meteo. Intenta más tarde.".into(),
+        Some(code) => format!("Open-Meteo respondió con error {code}."),
+        None if e.is_decode() => "Respuesta incompleta de Open-Meteo.".into(),
         None => "No se pudo conectar. Revisá tu conexión e intentá de nuevo.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn city_input_splits_country_code_for_open_meteo() {
+        assert_eq!(parse_city("Rosario, AR"), ("Rosario", Some("AR".into())));
+        assert_eq!(
+            parse_city("Buenos Aires, ar"),
+            ("Buenos Aires", Some("AR".into()))
+        );
+        assert_eq!(parse_city("Montevideo"), ("Montevideo", None));
+        assert_eq!(parse_city("Rosario, Argentina"), ("Rosario", None));
+        assert_eq!(parse_city("  "), ("", None));
+    }
+
+    #[test]
+    fn converts_open_meteo_current_and_hourly_forecast() {
+        let fixture = serde_json::json!({
+            "utc_offset_seconds": -10800,
+            "current": { "time": "2025-01-01T12:00", "temperature_2m": 25.0,
+                "relative_humidity_2m": 60, "apparent_temperature": 26.0,
+                "weather_code": 1, "cloud_cover": 20, "pressure_msl": 1012,
+                "wind_speed_10m": 3.5, "wind_direction_10m": 90 },
+            "hourly": { "time": ["2025-01-01T12:00", "2025-01-01T13:00"],
+                "temperature_2m": [25, 26], "relative_humidity_2m": [60, 58],
+                "apparent_temperature": [26, 27], "precipitation_probability": [0, 20],
+                "weather_code": [1, 61], "pressure_msl": [1012, 1011],
+                "cloud_cover": [20, 80], "visibility": [10000, 9000],
+                "wind_speed_10m": [3.5, 4.0], "wind_direction_10m": [90, 100] },
+            "daily": { "temperature_2m_min": [18], "temperature_2m_max": [29],
+                "sunrise": ["2025-01-01T05:45"], "sunset": ["2025-01-01T20:10"] }
+        });
+        let data = convert_open_meteo(fixture, "Rosario").unwrap();
+        assert_eq!(data.current.name, "Rosario");
+        assert_eq!(data.current.timezone, -10800);
+        assert_eq!(data.current.main.temp, 25.0);
+        assert_eq!(data.current.main.temp_min, 18.0);
+        assert_eq!(data.forecast.len(), 1);
+        assert_eq!(data.forecast[0].main.temp, 26.0);
+        assert_eq!(data.current.dt + data.current.timezone as i64, 1735732800);
+        assert_eq!(data.forecast[0].dt - data.current.dt, 3600);
+        assert_eq!(
+            data.current.sys.as_ref().unwrap().sunrise.unwrap() + data.current.timezone as i64,
+            1735710300
+        );
+        assert_eq!(data.forecast[0].pop, Some(0.2));
+        assert_eq!(data.forecast[0].weather[0].description, "Llovizna o lluvia");
+    }
+
+    #[test]
+    fn rejects_open_meteo_response_without_hourly_times() {
+        let result = convert_open_meteo(serde_json::json!({}), "Rosario");
+        assert!(matches!(result, Err(error) if error.contains("Respuesta horaria inválida")));
     }
 }
 
@@ -186,7 +337,7 @@ fn sample() -> WeatherData {
     let midnight = dt - (dt - 10800) % 86400;
     WeatherData {
         current: Current {
-            name: "Córdoba".into(),
+            name: "Rosario".into(),
             dt,
             timezone: -10800,
             visibility: Some(10000.),
@@ -208,8 +359,6 @@ fn sample() -> WeatherData {
 }
 struct App {
     city: String,
-    key: String,
-    edit_key: bool,
     demo: bool,
     fahrenheit: bool,
     rain: bool,
@@ -235,25 +384,20 @@ impl App {
             *font = FontId::monospace(14.);
         }
         ctx.set_style(style);
-        let mut app = Self {
-            city: "Córdoba, AR".into(),
-            key: env::var("OPENWEATHER_API_KEY").unwrap_or_default(),
-            edit_key: false,
+        let app = Self {
+            city: "Rosario, AR".into(),
             demo: true,
             fahrenheit: false,
             rain: false,
             data: sample(),
             error: None,
             recent: vec![
-                "Córdoba, AR".into(),
+                "Rosario, AR".into(),
                 "Buenos Aires, AR".into(),
                 "Montevideo, UY".into(),
             ],
             rx: None,
         };
-        if !app.key.trim().is_empty() {
-            app.search();
-        }
         app
     }
     fn search(&mut self) {
@@ -261,11 +405,6 @@ impl App {
             return;
         }
         self.error = None;
-        let key = self.key.trim().to_owned();
-        if key.is_empty() {
-            self.edit_key = true;
-            return;
-        }
         let city = self.city.trim().to_owned();
         if city.is_empty() {
             self.error = Some("Ingresá una ciudad.".into());
@@ -274,7 +413,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(fetch(city, key));
+            let _ = tx.send(fetch(city));
         });
     }
     fn poll(&mut self) {
@@ -293,7 +432,6 @@ impl App {
                 self.recent.truncate(4);
                 self.data = data;
                 self.demo = false;
-                self.edit_key = false;
             }
             Err(e) => self.error = Some(e),
         }
@@ -327,7 +465,7 @@ impl App {
         } else if self.demo {
             "DATOS DE EJEMPLO"
         } else {
-            "OPENWEATHER"
+            "OPEN-METEO"
         };
         label(
             p,
@@ -338,7 +476,9 @@ impl App {
             if self.demo { GOLD } else { PAPER },
         );
         ui.horizontal(|ui| {
-            let w = ui.available_width() - 299.;
+            // Reserve exactly the fixed controls plus their horizontal spacing,
+            // so the city field expands to fill the remaining row.
+            let w = (ui.available_width() - 190.).max(80.);
             let input = ui.add_sized(
                 [w, 34.],
                 TextEdit::singleline(&mut self.city)
@@ -354,20 +494,6 @@ impl App {
             if button(ui, "°F", 40., if self.fahrenheit { RED } else { FAINT }) {
                 self.fahrenheit = true;
             }
-            if button(
-                ui,
-                if self.edit_key {
-                    "Cerrar"
-                } else if self.demo {
-                    "Conectar"
-                } else {
-                    "Clave API"
-                },
-                100.,
-                PAPER,
-            ) {
-                self.edit_key = !self.edit_key;
-            }
         });
         ui.horizontal_wrapped(|ui| {
             for city in self.recent.clone() {
@@ -380,24 +506,6 @@ impl App {
                 }
             }
         });
-        if self.edit_key {
-            ui.label("Clave de OpenWeather para esta sesión");
-            ui.horizontal(|ui| {
-                let input = ui.add_sized(
-                    [ui.available_width() - 130., 32.],
-                    TextEdit::singleline(&mut self.key)
-                        .password(true)
-                        .hint_text("Pegá tu clave aquí"),
-                );
-                if button(ui, "Conectar", 116., RED) || enter(ui, &input) {
-                    self.search();
-                }
-            });
-            ui.hyperlink_to(
-                "Obtener una clave en OpenWeather",
-                "https://home.openweathermap.org/api_keys",
-            );
-        }
         if let Some(e) = &self.error {
             ui.colored_label(CORAL, e);
         }
@@ -760,9 +868,9 @@ impl eframe::App for App {
                         ui.colored_label(
                             FAINT,
                             RichText::new(if self.demo {
-                                "DEMO  /  Usá Conectar para consultar OpenWeather."
+                                "DEMO  /  Busca una ciudad para consultar Open-Meteo."
                             } else {
-                                "OpenWeather  /  Hora local de la ciudad  /  Intervalos de 3 h"
+                                "Open-Meteo  /  Hora local de la ciudad  /  Pronóstico horario"
                             })
                             .size(12.),
                         );
@@ -771,8 +879,18 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result<()> {
+    let icon = image::load_from_memory(include_bytes!("../Meteo.png"))
+        .expect("Meteo.icns debe ser un icono válido")
+        .to_rgba8();
+    let (width, height) = icon.dimensions();
+    let icon = eframe::egui::IconData {
+        rgba: icon.into_raw(),
+        width,
+        height,
+    };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_icon(std::sync::Arc::new(icon))
             .with_inner_size([940., 800.])
             .with_min_inner_size([570., 540.]),
         ..Default::default()
