@@ -96,3 +96,7 @@ Cargo writes the executable to `target/release/weather-app-rust` (`weather-app-r
 ## Sources and attribution
 
 Weather data by [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Meteo uses the [geocoding](https://open-meteo.com/en/docs/geocoding-api) and [forecast](https://open-meteo.com/en/docs) APIs, converts units and groups hourly readings by local date. The screenshot shows sample data.
+
+---
+
+<p align="center">Created by <a href="https://github.com/hernan-r">hernan-r</a></p>

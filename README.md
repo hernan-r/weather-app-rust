@@ -96,3 +96,7 @@ Cargo genera `target/release/weather-app-rust` (`weather-app-rust.exe` en Window
 ## Fuentes y atribución
 
 Datos meteorológicos de [Open-Meteo](https://open-meteo.com/) bajo [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.es). Meteo usa las API de [geocodificación](https://open-meteo.com/en/docs/geocoding-api) y [pronóstico](https://open-meteo.com/en/docs), convierte unidades y agrupa las lecturas horarias por fecha local. Los datos de la captura son de ejemplo.
+
+---
+
+<p align="center">Creada por <a href="https://github.com/hernan-r">hernan-r</a></p>

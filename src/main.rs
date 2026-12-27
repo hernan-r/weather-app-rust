@@ -835,6 +835,12 @@ impl eframe::App for App {
                             })
                             .size(12.),
                         );
+                        ui.vertical_centered(|ui| {
+                            ui.hyperlink_to(
+                                RichText::new("Creada por hernan-r").size(12.),
+                                "https://github.com/hernan-r",
+                            );
+                        });
                     });
             });
     }
