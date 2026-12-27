@@ -9,8 +9,10 @@ use std::{
 };
 #[derive(Clone, Deserialize)]
 struct Geo {
-    lat: f64,
-    lon: f64,
+    latitude: f64,
+    longitude: f64,
+    name: String,
+    country_code: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 struct Condition {
@@ -65,6 +67,20 @@ struct WeatherData {
     forecast: Vec<ForecastItem>,
 }
 
+impl WeatherData {
+    fn next_24h(&self) -> Vec<&ForecastItem> {
+        let now = self.current.dt;
+        self.forecast
+            .iter()
+            .filter(|item| {
+                let ahead = item.dt - now;
+                // Select the last hourly reading in each three-hour window.
+                (1..=86400).contains(&ahead) && (ahead - 1) % 10800 >= 7200
+            })
+            .collect()
+    }
+}
+
 fn fetch(city: String) -> Result<WeatherData, String> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
@@ -99,17 +115,19 @@ fn fetch(city: String) -> Result<WeatherData, String> {
         .ok_or_else(|| {
             "No encontramos esa ciudad. Prueba con ciudad y país (ej. Rosario, AR).".to_string()
         })?;
-    let place = Geo {
-        lat: result["latitude"].as_f64().unwrap_or_default(),
-        lon: result["longitude"].as_f64().unwrap_or_default(),
-    };
+    let place: Geo =
+        serde_json::from_value(result.clone()).map_err(|_| "Ubicación inválida de Open-Meteo.")?;
     let raw: serde_json::Value = client.get("https://api.open-meteo.com/v1/forecast")
-        .query(&[("latitude", place.lat.to_string()), ("longitude", place.lon.to_string()),
-        ("current", "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m".to_string()),
-        ("hourly", "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation_probability,weather_code,pressure_msl,cloud_cover,visibility,wind_speed_10m,wind_direction_10m".to_string()),
+        .query(&[("latitude", place.latitude.to_string()), ("longitude", place.longitude.to_string()),
+        ("current", "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,visibility,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m".to_string()),
+        ("hourly", "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation_probability,weather_code,pressure_msl,is_day".to_string()),
         ("daily", "temperature_2m_max,temperature_2m_min,sunrise,sunset".to_string()), ("forecast_days", "5".to_string()), ("timezone", "auto".to_string()), ("wind_speed_unit", "ms".to_string())])
         .send().map_err(api_error)?.error_for_status().map_err(api_error)?.json().map_err(api_error)?;
-    convert_open_meteo(raw, result["name"].as_str().unwrap_or(&city))
+    let mut data = convert_open_meteo(raw, &place.name)?;
+    if let Some(sys) = &mut data.current.sys {
+        sys.country = place.country_code;
+    }
+    Ok(data)
 }
 
 fn parse_city(city: &str) -> (&str, Option<String>) {
@@ -122,99 +140,97 @@ fn parse_city(city: &str) -> (&str, Option<String>) {
     (name, country_code)
 }
 
-fn local_timestamp(value: &str, offset_seconds: i64) -> i64 {
+fn local_timestamp(value: &str, offset_seconds: i64) -> Option<i64> {
     chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
         .map(|local| local.and_utc().timestamp() - offset_seconds)
         .or_else(|_| chrono::DateTime::parse_from_rfc3339(value).map(|dt| dt.timestamp()))
-        .unwrap_or_default()
+        .ok()
 }
 
 fn convert_open_meteo(raw: serde_json::Value, name: &str) -> Result<WeatherData, String> {
     let current = &raw["current"];
     let hourly = &raw["hourly"];
     let daily = &raw["daily"];
-    let num = |v: &serde_json::Value, k: &str, i: usize| v[k][i].as_f64().unwrap_or_default();
-    let code = |v: f64| match v as i32 {
-        0 => ("Despejado", "01d"),
-        1..=3 => ("Nubes y claros", "02d"),
+    let times = hourly["time"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("Respuesta horaria inválida de Open-Meteo.")?;
+    let required = |v: &serde_json::Value| v.as_f64().ok_or("Respuesta incompleta de Open-Meteo.");
+    let num = |v: &serde_json::Value, k: &str, i: usize| required(&v[k][i]);
+    let code = |v: f64, day: &serde_json::Value| match v as i32 {
+        0 => ("Despejado", if day == 0 { "01n" } else { "01d" }),
+        1..=2 => ("Nubes y claros", if day == 0 { "02n" } else { "02d" }),
+        3 => ("Cubierto", "04d"),
         45 | 48 => ("Niebla", "50d"),
         51..=67 => ("Llovizna o lluvia", "10d"),
-        71..=77 => ("Nieve", "13d"),
+        71..=77 | 85 | 86 => ("Nieve", "13d"),
         80..=82 => ("Chubascos", "09d"),
         95..=99 => ("Tormenta", "11d"),
         _ => ("Variable", "03d"),
     };
-    let timezone = raw["utc_offset_seconds"].as_i64().unwrap_or_default() as i32;
-    let dt = local_timestamp(
-        current["time"].as_str().unwrap_or_default(),
-        timezone as i64,
-    );
-    let ccode = code(current["weather_code"].as_f64().unwrap_or_default());
+    let timezone = raw["utc_offset_seconds"]
+        .as_i64()
+        .filter(|s| s.abs_diff(0) < 86400)
+        .ok_or("Zona horaria inválida de Open-Meteo.")? as i32;
+    let timestamp =
+        |v: &serde_json::Value| v.as_str().and_then(|s| local_timestamp(s, timezone as i64));
+    let dt = timestamp(&current["time"]).ok_or("Hora actual inválida de Open-Meteo.")?;
+    let ccode = code(required(&current["weather_code"])?, &current["is_day"]);
     let current_data = Current {
         timezone,
         name: name.into(),
         dt,
-        visibility: Some(10000.),
+        visibility: current["visibility"].as_f64(),
         main: MainWeather {
-            temp: current["temperature_2m"].as_f64().unwrap_or_default(),
-            feels_like: current["apparent_temperature"].as_f64().unwrap_or_default(),
-            temp_min: num(daily, "temperature_2m_min", 0),
-            temp_max: num(daily, "temperature_2m_max", 0),
-            pressure: current["pressure_msl"].as_f64().unwrap_or_default(),
-            humidity: current["relative_humidity_2m"].as_f64().unwrap_or_default(),
+            temp: required(&current["temperature_2m"])?,
+            feels_like: required(&current["apparent_temperature"])?,
+            temp_min: num(daily, "temperature_2m_min", 0)?,
+            temp_max: num(daily, "temperature_2m_max", 0)?,
+            pressure: required(&current["pressure_msl"])?,
+            humidity: required(&current["relative_humidity_2m"])?,
         },
         weather: vec![Condition {
             description: ccode.0.into(),
             icon: ccode.1.into(),
         }],
         wind: Wind {
-            speed: current["wind_speed_10m"].as_f64().unwrap_or_default(),
+            speed: required(&current["wind_speed_10m"])?,
             deg: current["wind_direction_10m"].as_f64(),
         },
-        clouds: Some(Clouds {
-            all: current["cloud_cover"].as_f64().unwrap_or_default(),
-        }),
+        clouds: current["cloud_cover"].as_f64().map(|all| Clouds { all }),
         sys: Some(Sys {
             country: None,
-            sunrise: daily["sunrise"][0]
-                .as_str()
-                .map(|s| local_timestamp(s, timezone as i64)),
-            sunset: daily["sunset"][0]
-                .as_str()
-                .map(|s| local_timestamp(s, timezone as i64)),
+            sunrise: timestamp(&daily["sunrise"][0]),
+            sunset: timestamp(&daily["sunset"][0]),
         }),
     };
-    let times = hourly["time"]
-        .as_array()
-        .ok_or_else(|| "Respuesta horaria inválida de Open-Meteo.".to_string())?;
+    // Keep the complete local day for daily extremes, including hours before now.
     let forecast = times
         .iter()
         .enumerate()
-        .skip(1)
-        .take(40)
         .map(|(i, t)| {
-            let temp = num(hourly, "temperature_2m", i);
-            let cond = code(num(hourly, "weather_code", i));
-            ForecastItem {
-                dt: local_timestamp(t.as_str().unwrap_or_default(), timezone as i64),
+            let temp = num(hourly, "temperature_2m", i)?;
+            let cond = code(num(hourly, "weather_code", i)?, &hourly["is_day"][i]);
+            Ok(ForecastItem {
+                dt: timestamp(t).ok_or("Hora de pronóstico inválida de Open-Meteo.")?,
                 pop: hourly["precipitation_probability"][i]
                     .as_f64()
                     .map(|v| v / 100.),
                 main: MainWeather {
                     temp,
-                    feels_like: num(hourly, "apparent_temperature", i),
+                    feels_like: num(hourly, "apparent_temperature", i)?,
                     temp_min: temp,
                     temp_max: temp,
-                    pressure: num(hourly, "pressure_msl", i),
-                    humidity: num(hourly, "relative_humidity_2m", i),
+                    pressure: num(hourly, "pressure_msl", i)?,
+                    humidity: num(hourly, "relative_humidity_2m", i)?,
                 },
                 weather: vec![Condition {
                     description: cond.0.into(),
                     icon: cond.1.into(),
                 }],
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(WeatherData {
         current: current_data,
         forecast,
@@ -222,7 +238,7 @@ fn convert_open_meteo(raw: serde_json::Value, name: &str) -> Result<WeatherData,
 }
 
 fn api_error(e: reqwest::Error) -> String {
-    // La URL de reqwest puede incluir appid. Mostrar solo mensajes controlados.
+    // No exponer la URL de búsqueda en los errores.
     match e.status().map(|s| s.as_u16()) {
         Some(401) => "Open-Meteo rechazó la solicitud.".into(),
         Some(404) => "No se encontró la ubicación solicitada.".into(),
@@ -234,61 +250,7 @@ fn api_error(e: reqwest::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn city_input_splits_country_code_for_open_meteo() {
-        assert_eq!(parse_city("Rosario, AR"), ("Rosario", Some("AR".into())));
-        assert_eq!(
-            parse_city("Buenos Aires, ar"),
-            ("Buenos Aires", Some("AR".into()))
-        );
-        assert_eq!(parse_city("Montevideo"), ("Montevideo", None));
-        assert_eq!(parse_city("Rosario, Argentina"), ("Rosario", None));
-        assert_eq!(parse_city("  "), ("", None));
-    }
-
-    #[test]
-    fn converts_open_meteo_current_and_hourly_forecast() {
-        let fixture = serde_json::json!({
-            "utc_offset_seconds": -10800,
-            "current": { "time": "2025-01-01T12:00", "temperature_2m": 25.0,
-                "relative_humidity_2m": 60, "apparent_temperature": 26.0,
-                "weather_code": 1, "cloud_cover": 20, "pressure_msl": 1012,
-                "wind_speed_10m": 3.5, "wind_direction_10m": 90 },
-            "hourly": { "time": ["2025-01-01T12:00", "2025-01-01T13:00"],
-                "temperature_2m": [25, 26], "relative_humidity_2m": [60, 58],
-                "apparent_temperature": [26, 27], "precipitation_probability": [0, 20],
-                "weather_code": [1, 61], "pressure_msl": [1012, 1011],
-                "cloud_cover": [20, 80], "visibility": [10000, 9000],
-                "wind_speed_10m": [3.5, 4.0], "wind_direction_10m": [90, 100] },
-            "daily": { "temperature_2m_min": [18], "temperature_2m_max": [29],
-                "sunrise": ["2025-01-01T05:45"], "sunset": ["2025-01-01T20:10"] }
-        });
-        let data = convert_open_meteo(fixture, "Rosario").unwrap();
-        assert_eq!(data.current.name, "Rosario");
-        assert_eq!(data.current.timezone, -10800);
-        assert_eq!(data.current.main.temp, 25.0);
-        assert_eq!(data.current.main.temp_min, 18.0);
-        assert_eq!(data.forecast.len(), 1);
-        assert_eq!(data.forecast[0].main.temp, 26.0);
-        assert_eq!(data.current.dt + data.current.timezone as i64, 1735732800);
-        assert_eq!(data.forecast[0].dt - data.current.dt, 3600);
-        assert_eq!(
-            data.current.sys.as_ref().unwrap().sunrise.unwrap() + data.current.timezone as i64,
-            1735710300
-        );
-        assert_eq!(data.forecast[0].pop, Some(0.2));
-        assert_eq!(data.forecast[0].weather[0].description, "Llovizna o lluvia");
-    }
-
-    #[test]
-    fn rejects_open_meteo_response_without_hourly_times() {
-        let result = convert_open_meteo(serde_json::json!({}), "Rosario");
-        assert!(matches!(result, Err(error) if error.contains("Respuesta horaria inválida")));
-    }
-}
+mod tests;
 
 fn sample() -> WeatherData {
     let dt = 1_798_120_800; // Fixed example, independent of the system clock.
@@ -384,7 +346,7 @@ impl App {
             *font = FontId::monospace(14.);
         }
         ctx.set_style(style);
-        let app = Self {
+        Self {
             city: "Rosario, AR".into(),
             demo: true,
             fahrenheit: false,
@@ -397,8 +359,7 @@ impl App {
                 "Montevideo, UY".into(),
             ],
             rx: None,
-        };
-        app
+        }
     }
     fn search(&mut self) {
         if self.rx.is_some() {
@@ -605,7 +566,7 @@ impl App {
                     .unwrap_or("--".into()),
             ),
             (
-                "Mín / Máx ahora",
+                "Mín / Máx hoy",
                 format!(
                     "{}° / {}°",
                     self.degrees(c.main.temp_min),
@@ -671,7 +632,7 @@ impl App {
                 if active { PAPER } else { INK },
             );
         }
-        let data = &self.data.forecast[..self.data.forecast.len().min(8)];
+        let data = self.data.next_24h();
         if data.is_empty() {
             label(
                 &p,
@@ -880,7 +841,7 @@ impl eframe::App for App {
 }
 fn main() -> eframe::Result<()> {
     let icon = image::load_from_memory(include_bytes!("../Meteo.png"))
-        .expect("Meteo.icns debe ser un icono válido")
+        .expect("Meteo.png debe ser un icono válido")
         .to_rgba8();
     let (width, height) = icon.dimensions();
     let icon = eframe::egui::IconData {
